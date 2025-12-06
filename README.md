@@ -18,7 +18,7 @@ pip install -r requirements.txt --extra-index-url https://download.pytorch.org/w
 ```
 ## 下载模型
 ```
-modelscope download --model Gluttony10/LongCat-Image-diffusers --local_dir ./models
+modelscope download --model Gluttony10/LongCat-Image-Edit-diffusers --local_dir ./models/LongCat-Image-Edit-diffusers
 ```
 ## 开始运行
 ```
