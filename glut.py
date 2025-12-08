@@ -1,6 +1,7 @@
 import os
 import gc
 import math
+from mmgp import offload
 import torch
 import numpy as np
 import gradio as gr
@@ -9,8 +10,9 @@ import psutil
 import random
 import argparse
 import datetime
-from diffusers.utils import load_image
-from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLProcessor, BitsAndBytesConfig
+from diffusers import FlowMatchEulerDiscreteScheduler
+from diffusers.models import AutoencoderKL
+from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLProcessor
 from longcat_image.models import LongCatImageTransformer2DModel
 from longcat_image.pipelines import LongCatImageEditPipeline, LongCatImagePipeline
 
@@ -44,60 +46,95 @@ else:
     device = "cpu"
 
 os.makedirs("outputs", exist_ok=True)
-repo_id = "./models/LongCat-Image-Edit"
+repo_id = "./models/LongCat-Image-diffusers"
 budgets = int(torch.cuda.get_device_properties(0).total_memory/1048576 - args.res_vram)
 stop_generation = False
 mode_loaded = None
 pipe = None
+mmgp = None
 prompt_cache = None
 negative_prompt_cache = None
 image_loaded = None
 
 
 def load_model(mode):
-    global pipe
-    quantization_config = BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_compute_dtype=dtype,
-        bnb_4bit_quant_type="nf4",
+    global pipe, mmgp
+    """text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+        repo_id, 
+        subfolder="text_encoder", 
+        torch_dtype=dtype, 
     )
+    transformer = LongCatImageTransformer2DModel.from_pretrained(
+        repo_id, 
+        subfolder="transformer", 
+        torch_dtype=dtype, 
+    )"""
+    text_encoder = offload.fast_load_transformers_model(
+        f"{repo_id}/text_encoder/mmgp.safetensors",
+        do_quantize=False,
+        modelClass=Qwen2_5_VLForConditionalGeneration,
+        forcedConfigPath=f"{repo_id}/text_encoder/config.json",
+    )
+    text_processor = Qwen2_5_VLProcessor.from_pretrained(repo_id, subfolder="tokenizer", use_fast=False)
+    tokenizer = text_processor.tokenizer
+    scheduler = FlowMatchEulerDiscreteScheduler.from_pretrained(repo_id, subfolder="scheduler")
+    vae = AutoencoderKL.from_pretrained(repo_id, subfolder="vae", torch_dtype=dtype)
     if mode == "t2i":
-        """pipe = LongCatImagePipeline.from_pretrained(
-            repo_id, 
+        if pipe is not None:
+            mmgp.release()
+        transformer = offload.fast_load_transformers_model(
+            f"{repo_id}/transformer/mmgp.safetensors",
+            do_quantize=False,
+            modelClass=LongCatImageTransformer2DModel,
+            forcedConfigPath=f"{repo_id}/transformer/config.json",
+        )
+        pipe = LongCatImagePipeline(
+            scheduler=scheduler,
+            vae=vae,
             text_encoder=text_encoder,
-            transformer=transformer,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=False, 
-        )"""
-    elif mode == "edit":
-        text_processor = Qwen2_5_VLProcessor.from_pretrained(repo_id, subfolder="tokenizer")
-        text_encoder = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            repo_id, 
-            subfolder="text_encoder", 
-            torch_dtype=dtype, 
-            #quantization_config=quantization_config, 
-        )
-        transformer = LongCatImageTransformer2DModel.from_pretrained(
-            repo_id, 
-            subfolder="transformer", 
-            torch_dtype=dtype, 
-            #quantization_config=quantization_config, 
-        )
-        pipe = LongCatImageEditPipeline.from_pretrained(
-            repo_id, 
+            tokenizer=tokenizer,
             text_processor=text_processor,
-            text_encoder=text_encoder,
             transformer=transformer,
-            torch_dtype=dtype,
-            low_cpu_mem_usage=False,
         )
-        pipe.enable_model_cpu_offload()
+    elif mode == "edit":
+        if pipe is not None:
+            mmgp.release()
+        transformer = offload.fast_load_transformers_model(
+            f"{repo_id}/transformer/mmgp2.safetensors",
+            do_quantize=False,
+            modelClass=LongCatImageTransformer2DModel,
+            forcedConfigPath=f"{repo_id}/transformer/config.json",
+        )
+        pipe = LongCatImageEditPipeline(
+            scheduler=scheduler,
+            vae=vae,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            text_processor=text_processor,
+            transformer=transformer,
+        )
+    mmgp = offload.all(
+        pipe, 
+        pinnedMemory= ["text_encoder", "transformer"],
+        budgets={'*': budgets}, 
+        extraModelsToQuantize = ["text_encoder"],
+        compile=True if args.compile else False,
+    )
     if torch.cuda.get_device_capability()[0] >= 8:
         pipe.transformer.set_attention_backend("flash")
     else:
         pipe.transformer.set_attention_backend("native")
-
-
+    """offload.save_model(
+        model=pipe.text_encoder, 
+        file_path=f"{repo_id}/text_encoder/mmgp.safetensors", 
+        config_file_path=f"{repo_id}/text_encoder/config.json",
+    )
+    offload.save_model(
+        model=pipe.transformer, 
+        file_path=f"{repo_id}/transformer/mmgp2.safetensors", 
+        config_file_path=f"{repo_id}/transformer/config.json",
+    )"""
+    
 # 解决冲突端口（感谢licyk酱提供的代码~）
 def find_port(port: int) -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -142,6 +179,51 @@ def scale_resolution_1_5(width, height):
     new_width = int(width * 1.5) // 16 * 16
     new_height = int(height * 1.5) // 16 * 16
     return new_width, new_height, "✅ 分辨率已调整为1.5倍"
+
+
+def generate_t2i(
+    prompt, 
+    negative_prompt,
+    width, 
+    height, 
+    num_inference_steps, 
+    batch_images, 
+    seed_param, 
+):
+    global stop_generation, mode_loaded, prompt_cache, negative_prompt_cache, prompt_embeds, prompt_embeds_mask, negative_prompt_embeds, negative_prompt_embeds_mask, image_loaded
+    if mode_loaded != "t2i":
+        load_model("t2i")
+        mode_loaded = "t2i"
+    results = []
+    if seed_param < 0:
+        seed = random.randint(0, np.iinfo(np.int32).max)
+    else:
+        seed = seed_param
+    for i in range(batch_images):
+        if stop_generation:
+            stop_generation = False
+            yield results, f"✅ 生成已中止，最后种子数{seed+i-1}"
+            break
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"outputs/{timestamp}.png"
+        output = pipe(
+            prompt=prompt, 
+            negative_prompt=negative_prompt,
+            width=width,
+            height=height,
+            num_inference_steps=num_inference_steps, 
+            guidance_scale=4.5, 
+            generator=torch.Generator().manual_seed(seed+i),
+            #enable_prompt_rewrite=False,
+        )
+        image = output.images[0]
+        image.save(filename)
+        results.append(image)
+        yield results, f"种子数{seed+i}，保存地址{filename}"
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
 
 
 def generate_edit(
@@ -204,6 +286,26 @@ with gr.Blocks(title="LongCat-Image-diffusers", theme=gr.themes.Soft(font=[gr.th
             </div>
             """)
     with gr.Tabs():
+        with gr.TabItem("文生图"):
+            with gr.Row():
+                with gr.Column():
+                    prompt_t2i = gr.Textbox(label="提示词", placeholder="请输入提示词...")
+                    negative_prompt_t2i = gr.Textbox(label="负面提示词", placeholder="请输入负面提示词...")
+                    generate_button_t2i = gr.Button("🖼️ 开始生成", variant='primary')
+                    with gr.Accordion("参数设置", open=True):
+                        with gr.Row():
+                            width_t2i = gr.Slider(label="宽度", minimum=256, maximum=2048, step=16, value=1024)
+                            height_t2i = gr.Slider(label="高度", minimum=256, maximum=2048, step=16, value=1024)
+                        with gr.Row():
+                            exchange_button_t2i = gr.Button("🔄 交换宽高")
+                            scale_1_5_button_t2i = gr.Button("1.5倍分辨率")
+                        batch_images_t2i = gr.Slider(label="批量生成", minimum=1, maximum=100, step=1, value=1)
+                        num_inference_steps_t2i = gr.Slider(label="采样步数（推荐50步）", minimum=1, maximum=100, step=1, value=28)
+                        seed_param_t2i = gr.Number(label="种子，请输入自然数，-1为随机", value=-1)
+                with gr.Column():
+                    info_t2i = gr.Textbox(label="提示信息", interactive=False)
+                    image_output_t2i = gr.Gallery(label="生成结果", interactive=False)
+                    stop_button_t2i = gr.Button("中止生成", variant="stop")
         with gr.TabItem("图像编辑"):
             with gr.Row():
                 with gr.Column():
@@ -219,8 +321,37 @@ with gr.Blocks(title="LongCat-Image-diffusers", theme=gr.themes.Soft(font=[gr.th
                     info_edit = gr.Textbox(label="提示信息", interactive=False)
                     image_output_edit = gr.Gallery(label="生成结果", interactive=False)
                     stop_button_edit = gr.Button("中止生成", variant="stop")
-        
-    # ControlNet
+    # 文生图
+    gr.on(
+        triggers=[generate_button_t2i.click, prompt_t2i.submit],
+        fn = generate_t2i,
+        inputs = [
+            prompt_t2i,
+            negative_prompt_t2i,
+            width_t2i,
+            height_t2i,
+            num_inference_steps_t2i,
+            batch_images_t2i,
+            seed_param_t2i,
+        ],
+        outputs = [image_output_t2i, info_t2i]
+    )
+    exchange_button_t2i.click(
+        fn=exchange_width_height, 
+        inputs=[width_t2i, height_t2i], 
+        outputs=[width_t2i, height_t2i, info_t2i]
+    )
+    scale_1_5_button_t2i.click(
+        fn=scale_resolution_1_5,
+        inputs=[width_t2i, height_t2i],
+        outputs=[width_t2i, height_t2i, info_t2i]
+    )
+    stop_button_t2i.click(
+        fn=stop_generate, 
+        inputs=[], 
+        outputs=[info_t2i]
+    )
+    # 图像编辑
     gr.on(
         triggers=[generate_button_edit.click, prompt_edit.submit],
         fn = generate_edit,
@@ -233,6 +364,11 @@ with gr.Blocks(title="LongCat-Image-diffusers", theme=gr.themes.Soft(font=[gr.th
             seed_param_edit,
         ],
         outputs = [image_output_edit, info_edit]
+    )
+    stop_button_edit.click(
+        fn=stop_generate, 
+        inputs=[], 
+        outputs=[info_edit]
     )
 
 if __name__ == "__main__": 

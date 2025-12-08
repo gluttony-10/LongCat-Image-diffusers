@@ -6,9 +6,8 @@ import torch.nn.functional as F
 
 from diffusers.models.transformers.transformer_flux import \
     FluxTransformerBlock, FluxSingleTransformerBlock, \
-    AdaLayerNormContinuous, Transformer2DModelOutput
+    AdaLayerNormContinuous, Transformer2DModelOutput, FluxPosEmbed
 from diffusers.models.embeddings import Timesteps, TimestepEmbedding
-from diffusers.models.transformers.transformer_flux import FluxPosEmbed
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 from accelerate.logging import get_logger

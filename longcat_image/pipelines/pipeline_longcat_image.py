@@ -147,7 +147,7 @@ class LongCatImagePipeline(
         tokenizer: AutoTokenizer,
         text_processor: AutoProcessor,
         transformer: LongCatImageTransformer2DModel,
-        image_encoder: CLIPVisionModelWithProjection,
+        image_encoder: CLIPVisionModelWithProjection = None,
         feature_extractor: CLIPImageProcessor = None,
         
     ):
@@ -199,7 +199,7 @@ class LongCatImagePipeline(
         )
         inputs = self.text_processor(
             text=[text],padding=True,return_tensors="pt",)
-        inputs = inputs.to(device)
+        inputs = inputs.to("cpu")
 
         generated_ids = self.text_encoder.generate(**inputs, max_new_tokens=self.max_tokenizer_len)
         generated_ids_trimmed = [

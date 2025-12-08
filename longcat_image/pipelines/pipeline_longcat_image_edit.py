@@ -30,7 +30,7 @@ from diffusers.utils import (
     is_torch_xla_available,
     logging,
 )
-from transformers import AutoTokenizer, AutoModel, AutoProcessor, Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLProcessor
+from transformers import AutoTokenizer, AutoModel, AutoProcessor
 
 from diffusers.utils.torch_utils import randn_tensor
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline
@@ -81,10 +81,10 @@ class LongCatImageEditPipeline(
         self,
         scheduler: FlowMatchEulerDiscreteScheduler,
         vae: AutoencoderKL,
-        text_encoder: Qwen2_5_VLForConditionalGeneration,
+        text_encoder: AutoModel,
         tokenizer: AutoTokenizer,
-        text_processor: Qwen2_5_VLProcessor,
-        transformer=LongCatImageTransformer2DModel,
+        text_processor: AutoProcessor,
+        transformer: LongCatImageTransformer2DModel,
         image_encoder: CLIPVisionModelWithProjection = None,
         feature_extractor: CLIPImageProcessor = None,
     ):
@@ -116,17 +116,6 @@ class LongCatImageEditPipeline(
         self.max_tokenizer_len = 512
         self.latent_channels = 16
 
-    def _ensure_device_consistency(self, tensor):
-        """确保张量与模型的执行设备一致"""
-        if hasattr(self, '_execution_device') and self._execution_device != tensor.device:
-            return tensor.to(self._execution_device)
-        return tensor
-
-    def _ensure_model_on_device(self, model):
-        """确保模型在正确的设备上（对于CPU卸载的模型）"""
-        if hasattr(model, '_hf_hook') and model._hf_hook is not None:
-            return model.to(self._execution_device)
-        return model
 
     @torch.inference_mode()
     def encode_prompt(self,
@@ -134,19 +123,11 @@ class LongCatImageEditPipeline(
                       prompts,
                       device,
                       dtype):
-        # 确保text_encoder在正确的设备上（处理CPU卸载）
-        self.text_encoder = self._ensure_model_on_device(self.text_encoder)
-            
         raw_vl_input = self.image_processor_vl(images=image,return_tensors="pt")
         pixel_values = raw_vl_input['pixel_values']
         image_grid_thw = raw_vl_input['image_grid_thw']
 
-        prompts = [prompt.strip('"') if prompt and prompt.startswith('"') and prompt.endswith('"') else prompt for prompt in prompts]
-        
-        # 确保 prompts[0] 不为 None
-        if not prompts or prompts[0] is None:
-            prompts[0] = ""
-        
+        prompts = [prompt.strip('"') if prompt.startswith('"') and prompt.endswith('"') else prompt for prompt in prompts]
         all_tokens = []
         
         for clean_prompt_sub, matched in split_quotation(prompts[0]):
@@ -301,9 +282,6 @@ class LongCatImageEditPipeline(
             image_latents = self._pack_latents(
                 image_latents, batch_size, num_channels_latents, height, width
             )
-            
-            # 确保image_latents在执行设备上
-            image_latents = self._ensure_device_consistency(image_latents)
 
             image_latents_ids = prepare_pos_ids(modality_id=2,
                                            type='image',
@@ -323,7 +301,7 @@ class LongCatImageEditPipeline(
             latents = self._pack_latents(latents, batch_size, num_channels_latents, height, width)
         else:
             latents = latents.to(device=device, dtype=dtype)
-
+        image_latents = image_latents.to(device=device, dtype=dtype)
         latents_ids = prepare_pos_ids(modality_id=1,
                                         type='image',
                                         start=(prompt_embeds_length,
@@ -405,13 +383,13 @@ class LongCatImageEditPipeline(
             image=prompt_image,
             prompts=prompt,
             device=device,
-            dtype=torch.float16
+            dtype=torch.float64
         )
         negative_prompt_embeds, negative_text_ids = self.encode_prompt(
             image=prompt_image,
             prompts=negative_prompt, 
             device = device, 
-            dtype=torch.float16
+            dtype=torch.float64
         )
 
         # 4. Prepare latent variables
@@ -475,28 +453,11 @@ class LongCatImageEditPipeline(
                 
                 latent_model_input = latents
                 if image_latents is not None:
-                    # 确保image_latents在正确的设备上
-                    image_latents = self._ensure_device_consistency(image_latents)
                     latent_model_input = torch.cat([latents, image_latents], dim=1)
 
                 latent_model_input = torch.cat([latent_model_input] * 2) if self.do_classifier_free_guidance else latent_model_input
 
                 timestep = t.expand(latent_model_input.shape[0]).to(latents.dtype)
-                
-                # 确保transformer在正确的设备上（处理CPU卸载）
-                self.transformer = self._ensure_model_on_device(self.transformer)
-                
-                # 确保所有输入张量在正确的设备上
-                latent_model_input = self._ensure_device_consistency(latent_model_input)
-                prompt_embeds = self._ensure_device_consistency(prompt_embeds)
-                text_ids = self._ensure_device_consistency(text_ids)
-                latent_image_ids = self._ensure_device_consistency(latent_image_ids)
-                
-                # 确保transformer的所有参数都在正确的设备上
-                device = latent_model_input.device
-                for param in self.transformer.parameters():
-                    if param.device != device:
-                        param.data = param.data.to(device)
                 
                 noise_pred = self.transformer(
                     hidden_states=latent_model_input,
